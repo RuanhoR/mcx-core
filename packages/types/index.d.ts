@@ -116,6 +116,12 @@ interface McxCompletionTag {
   extends?: string[];
   /** container tags keep child-context on the following line */
   container?: boolean;
+  /**
+   * Embedded language region inside this tag, e.g. CSS in `<style>` or TS in
+   * `<script>`. Language servers use this for embedded completion, highlighting
+   * and formatting. Optional for backward compatibility.
+   */
+  embedded?: { lang: 'css' | 'ts' | 'javascript'; doc?: string };
   snippet?: string;
   documentation?: string;
 }

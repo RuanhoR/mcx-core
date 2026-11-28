@@ -28,16 +28,25 @@ function insertAtSourcePosition(
   node.start = start;
   body.splice(index, 0, node as t.Statement);
 }
+interface CjsTransformResult {
+  code: string;
+  /** Source map from generated CJS positions back into `code`. */
+  map?: unknown;
+}
+
 /**
- * ESM => CJS
+ * ESM => CJS. With `withMap` the Babel generator also emits a source map so a
+ * runtime error's generated position can be traced back to the transpiled
+ * script, then (via remapScriptLoc) to the original .mcx line.
  */
-function transformESMToCJS(
+function transformESMToCJSInner(
   code: string,
   hook?: (
     data: t.CallExpression | t.MemberExpression,
     setData?: (newData: t.Expression) => void,
   ) => void,
-): string {
+  withMap: boolean = false,
+): CjsTransformResult {
   const compileData = compileJSFn(code);
   const body = [...compileData.node.body];
   const defines: t.VariableDeclarator[] = [];
@@ -219,7 +228,36 @@ function transformESMToCJS(
   body.unshift(t.variableDeclaration('var', defines));
   body.push(...exportsArr.map(i => t.expressionStatement(i)));
 
-  return generator.generate(t.program(body)).code;
+  const program = t.program(body);
+  if (withMap) {
+    const result = generator.generate(program, {
+      sourceMaps: true,
+      sourceFileName: 'script.ts',
+    });
+    return { code: result.code, map: result.map };
+  }
+  return { code: generator.generate(program).code };
+}
+
+function transformESMToCJS(
+  code: string,
+  hook?: (
+    data: t.CallExpression | t.MemberExpression,
+    setData?: (newData: t.Expression) => void,
+  ) => void,
+): string {
+  return transformESMToCJSInner(code, hook).code;
+}
+
+/** ESM => CJS with a source map back into the input code. */
+function transformESMToCJSWithMap(
+  code: string,
+  hook?: (
+    data: t.CallExpression | t.MemberExpression,
+    setData?: (newData: t.Expression) => void,
+  ) => void,
+): CjsTransformResult {
+  return transformESMToCJSInner(code, hook, true);
 }
 
 /**
@@ -278,4 +316,9 @@ function transformImportIRtoRequire(
   }
   return define;
 }
-export { transformESMToCJS, transformImportIRtoRequire };
+export {
+  transformESMToCJS,
+  transformESMToCJSWithMap,
+  transformImportIRtoRequire,
+};
+export type { CjsTransformResult };

@@ -5,6 +5,7 @@ import type {
   JsonUIPluginOptions,
   JsonUIPluginState,
   JsonUIServerFormPage,
+  JsonUIValue,
 } from './types.js';
 
 /** Reject absolute paths and traversal, keep generated output inside the pack. */
@@ -75,14 +76,22 @@ export function resetState(
   state.loaded = false;
 }
 
-/** Shared `ui/server_form.json` shell, aggregated from every server_form Ui. */
-export function buildServerFormShell(
-  pages: JsonUIServerFormPage[],
-  marker: string,
-): JsonUIDocument {
-  const factories = pages.map(page => ({
-    [`mbler_form_factory_${page.screen}`]: {
+/** Per-addon `ui/server_form.json` bridge. */
+
+/**
+ * Build a `server_form.json` that adds ONE bridge per server_form Ui in this
+ * pack. Multiple packs' `modifications` accumulate in pack order; each bridge
+ * has a unique name so packs never clobber one another, and each points at its
+ * own `@<namespace>.root` whose own title binding controls visibility.
+ *
+ * Adding a new addon therefore never touches any existing pack's file: it just
+ * emits its own bridge here.
+ */
+export function buildServerFormShell(pages: JsonUIServerFormPage[]): JsonUIDocument {
+  const bridges = pages.map((page) => ({
+    [`${page.namespace}_bridge`]: {
       type: 'panel',
+      size: ['100%', '100%'] as JsonUIValue,
       factory: {
         name: 'server_form_factory',
         control_ids: { long_form: `@${page.namespace}.root` },
@@ -92,13 +101,12 @@ export function buildServerFormShell(
   return {
     namespace: 'server_form',
     main_screen_content: {
-      type: 'panel',
-      size: ['fill', 'fill'],
+      size: ['100%', '100%'] as JsonUIValue,
       modifications: [
         {
           array_name: 'controls',
           operation: 'insert_back',
-          value: factories,
+          value: bridges,
         },
       ],
     },
@@ -111,7 +119,7 @@ export function buildServerFormShell(
             { binding_name: '#title_text' },
             {
               binding_type: 'view',
-              source_property_name: `((#title_text - '${marker}') = #title_text)`,
+              source_property_name: "((#title_text - ':') = #title_text)",
               target_property_name: '#visible',
             },
           ],
@@ -127,7 +135,7 @@ export function buildServerFormShell(
       play_event: 'screen.exit_pop',
       end_event: 'screen.exit_end',
     },
-    third_party_server_screen: {
+    'third_party_server_screen@common.base_screen': {
       type: 'screen',
       button_mappings: [
         {
@@ -143,7 +151,7 @@ export function buildServerFormShell(
   };
 }
 
-/** Flush files that must be shared by all Ui files in one build. */
+
 export function flushBuild(
   state: JsonUIPluginState,
   options: JsonUIPluginOptions,
@@ -157,7 +165,7 @@ export function flushBuild(
     writeJsonFile(
       state.resourcesDir,
       shellPath,
-      buildServerFormShell(state.serverFormPages, marker),
+      buildServerFormShell(state.serverFormPages),
     );
     if (!state.uiDefs.includes(shellPath)) state.uiDefs.push(shellPath);
     written.push(shellPath);

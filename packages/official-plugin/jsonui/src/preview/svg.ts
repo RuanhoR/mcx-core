@@ -19,12 +19,15 @@ export interface SvgRenderOptions {
   scale?: number;
   /** resolve a texture path to a data URI so screenshots stay self contained */
   textureUri?: (path: string) => string | undefined;
+
   /**
    * Unifont bitmaps for the codepoints used by this screen (codepoint → hex
    * rows, same format as unifont.hex). When provided, text is drawn with the
    * game's pixel glyphs; otherwise the renderer falls back to system fonts.
    */
   glyphs?: Map<number, string> | undefined;
+  /** draw control id/type outlines over the game render (the "tag layer") */
+  showTags?: boolean;
 }
 
 function escapeXml(value: string): string {
@@ -101,6 +104,8 @@ function drawTextGlyphs(
   box: LayoutBox,
   out: string[],
   glyphs: Map<number, string>,
+  ox: number = 0,
+  oy: number = 0,
   defsOut?: Map<number, string>,
 ): boolean {
   const text = box.text;
@@ -198,17 +203,19 @@ function drawTextGlyphs(
   const linePitch = LINE_HEIGHT * fontScale;
   const blockHeight = text.lines.length * linePitch;
   const vCenter = box.kind === 'button' || box.kind === 'toggle';
-  const startY = vCenter ? box.y + (box.h - blockHeight) / 2 : box.y;
+  const baseX = ox + box.x;
+  const baseY = oy + box.y;
+  const startY = vCenter ? baseY + (box.h - blockHeight) / 2 : baseY;
 
   let style: RunStyle = PLAIN;
   text.lines.forEach((line, index) => {
     const lineWidth = (widths[index] ?? 0) * fontScale;
     const x0 =
       text.align === 'left'
-        ? box.x
+        ? baseX
         : text.align === 'right'
-          ? box.x + box.w - lineWidth
-          : box.x + (box.w - lineWidth) / 2;
+          ? baseX + box.w - lineWidth
+          : baseX + (box.w - lineWidth) / 2;
     const y = startY + index * linePitch + GLYPH_TOP * fontScale;
     style = drawRuns(line, x0, y, style);
   });
@@ -220,37 +227,76 @@ function drawTextSystem(
   box: LayoutBox,
   out: string[],
   key: string,
+  ox: number = 0,
+  oy: number = 0,
 ): void {
   const text = box.text;
   if (!text || !text.text) return;
   const anchor =
     text.align === 'left' ? 'start' : text.align === 'right' ? 'end' : 'middle';
+  const baseX = ox + box.x;
+  const baseY = oy + box.y;
   const x =
     text.align === 'left'
-      ? box.x + 1
+      ? baseX + 1
       : text.align === 'right'
-        ? box.x + box.w - 1
-        : box.x + box.w / 2;
+        ? baseX + box.w - 1
+        : baseX + box.w / 2;
   const lines = text.text.split('\n');
   const lineHeight = text.fontSize * 1.18;
-  const startY = box.y + box.h / 2 - ((lines.length - 1) * lineHeight) / 2;
+  const startY = baseY + box.h / 2 - ((lines.length - 1) * lineHeight) / 2;
+  // Measure runs in fs=1 units, then lay them out with the same alignment the
+  // glyph renderer uses, so § colour/bold/italic codes render correctly here.
+  const measureRuns = (line: string) => {
+    let style = PLAIN;
+    let total = 0;
+    const runs: { text: string; color: string; bold: boolean; italic: boolean; width: number }[] = [];
+    for (const run of parseRich(line, style).runs) {
+      style = run.style;
+      const width = [...run.text].reduce((sum, ch) => sum + charWidth(ch, false), 0);
+      runs.push({
+        text: run.text,
+        color: run.style.color ?? text.color,
+        bold: run.style.bold,
+        italic: run.style.italic,
+        width,
+      });
+      total += width;
+    }
+    return { runs, total };
+  };
+
   lines.forEach((line, index) => {
     const y = startY + index * lineHeight;
-    const common = `x="${round(x)}" y="${round(y)}" text-anchor="${anchor}" font-size="${round(
-      text.fontSize,
-    )}" font-family="'Minecraftia','Minecraft',ui-monospace,Consolas,monospace" dominant-baseline="middle"`;
-    if (text.shadow) {
+    const { runs, total } = measureRuns(line);
+    const scale = text.fontSize / BASE_FONT_SIZE;
+    let cursor =
+      text.align === 'left'
+        ? x
+        : text.align === 'right'
+          ? x - total * scale
+          : x - (total * scale) / 2;
+    for (const run of runs) {
+      if (!run.text) continue;
+      const rw = run.width * scale;
+      const weight = run.bold ? 'bold' : 'normal';
+      const styleAttr = run.italic ? 'italic' : 'normal';
+      const font = `font-style="${styleAttr}" font-weight="${weight}"`;
+      const common = `y="${round(y)}" text-anchor="start" font-size="${round(
+        text.fontSize,
+      )}" ${font} font-family="'Minecraftia','Minecraft',ui-monospace,Consolas,monospace" dominant-baseline="middle"`;
+      if (text.shadow) {
+        out.push(
+          `<text x="${round(cursor + 1)}" ${common} fill="#3f3f3f" data-part="${key}-shadow">${escapeXml(run.text)}</text>`,
+        );
+      }
       out.push(
-        `<text ${common} fill="#3f3f3f" transform="translate(1,1)" data-part="${key}-shadow">${escapeXml(
-          line,
-        )}</text>`,
+        `<text x="${round(cursor)}" ${common} fill="${escapeXml(
+          run.color,
+        )}" opacity="${text.dynamic ? 0.85 : 1}" data-part="${key}">${escapeXml(run.text)}</text>`,
       );
+      cursor += rw;
     }
-    out.push(
-      `<text ${common} fill="${escapeXml(
-        text.color,
-      )}" opacity="${text.dynamic ? 0.85 : 1}" data-part="${key}">${escapeXml(line)}</text>`,
-    );
   });
 }
 
@@ -259,14 +305,63 @@ function drawText(
   out: string[],
   key: string,
   glyphs: Map<number, string> | undefined,
+  ox: number = 0,
+  oy: number = 0,
 ): void {
   // drawTextGlyphs validates every codepoint before emitting anything, so a
   // `false` result leaves `out` untouched and the system-font path can take over
   if (glyphs && box.text?.text) {
-    const ok = drawTextGlyphs(box, out, glyphs);
+    const ok = drawTextGlyphs(box, out, glyphs, ox, oy);
     if (ok) return;
   }
-  drawTextSystem(box, out, key);
+  drawTextSystem(box, out, key, ox, oy);
+}
+
+/** Render a texture as a 9-slice so borders stay crisp when stretched. */
+function drawNineslice(
+  uri: string,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  inset: number,
+  srcW: number,
+  srcH: number,
+  uid: string,
+  out: string[],
+): void {
+  // Clamp inset to at most half the source so the 9 regions stay valid.
+  const s = Math.max(0, Math.min(inset, Math.floor(srcW / 2), Math.floor(srcH / 2)));
+  if (s === 0) {
+    out.push(`<image x="${round(x)}" y="${round(y)}" width="${round(w)}" height="${round(h)}" href="${uri}" preserveAspectRatio="none" />`);
+    return;
+  }
+  const sx = [0, s, srcW - s, srcW];
+  const sy = [0, s, srcH - s, srcH];
+  const dx = [x, x + s, x + w - s, x + w];
+  const dy = [y, y + s, y + h - s, y + h];
+  // Each source sub-rect is scaled into its destination cell and clipped to
+  // that cell. clipPath (userSpaceOnUse) works in both browsers and librsvg.
+  for (let row = 0; row < 3; row++) {
+    for (let col = 0; col < 3; col++) {
+      const sw = sx[col + 1]! - sx[col]!;
+      const sh = sy[row + 1]! - sy[row]!;
+      const dw = dx[col + 1]! - dx[col]!;
+      const dh = dy[row + 1]! - dy[row]!;
+      if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) continue;
+      const scaleX = dw / sw;
+      const scaleY = dh / sh;
+      const imgX = dx[col]! - sx[col]! * scaleX;
+      const imgY = dy[row]! - sy[row]! * scaleY;
+      const imgW = srcW * scaleX;
+      const imgH = srcH * scaleY;
+      const clipId = `ns-${uid}-${row}-${col}`;
+      out.push(
+        `<defs><clipPath id="${clipId}"><rect x="${round(dx[col]!)}" y="${round(dy[row]!)}" width="${round(dw)}" height="${round(dh)}" /></clipPath></defs>`,
+        `<g clip-path="url(#${clipId})"><image x="${round(imgX)}" y="${round(imgY)}" width="${round(imgW)}" height="${round(imgH)}" href="${uri}" preserveAspectRatio="none" /></g>`,
+      );
+    }
+  }
 }
 
 function drawBox(
@@ -290,6 +385,15 @@ function drawBox(
     `<g opacity="${round(alpha)}" data-id="${escapeXml(box.id)}" data-kind="${box.kind}">`,
   );
 
+  if (options.showTags) {
+    const tagColor = box.kind === 'image' ? '#38bdf8' : box.kind === 'grid' ? '#f472b6' : '#a3e635';
+    out.push(
+      `<rect x="${x}" y="${y}" width="${Math.max(0, w)}" height="${Math.max(0, h)}" fill="none" stroke="${tagColor}" stroke-width="1" stroke-dasharray="2 2" opacity="0.9" />`,
+      `<rect x="${x}" y="${y}" width="${Math.min(w, Math.max(18, box.id.length * 6 + 8))}" height="10" fill="#0b1220" opacity="0.85" />`,
+      `<text x="${x + 2}" y="${y + 8}" font-size="7" fill="${tagColor}" font-family="ui-monospace,Consolas,monospace">${escapeXml(box.id)}</text>`,
+    );
+  }
+
   switch (box.kind) {
     case 'button':
     case 'toggle': {
@@ -299,13 +403,24 @@ function drawBox(
           Math.max(0, w - 2),
         )}" height="${round(Math.max(0, h * 0.45))}" fill="#a0a0a0" opacity="0.55" />`,
       );
-      drawText(box, out, key, glyphs);
+      drawText(box, out, key, glyphs, offsetX, offsetY);
       break;
     }
     case 'label':
-      drawText(box, out, key, glyphs);
+      drawText(box, out, key, glyphs, offsetX, offsetY);
       break;
     case 'image': {
+      const texPath = box.texture?.path ?? '';
+      // Vanilla dialog backgrounds are 9-slice textures (16x16). Stretching
+      // them whole produces a giant blurry blob; the game draws a border, so
+      // render an equivalent panel instead.
+      if (/dialog_background/i.test(texPath) && !box.texture?.dynamic) {
+        out.push(
+          `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#1b2029" fill-opacity="0.92" stroke="#6b7280" stroke-width="2" rx="4" />`,
+          `<rect x="${x + 3}" y="${y + 3}" width="${Math.max(0, w - 6)}" height="${Math.max(0, h - 6)}" fill="none" stroke="#3a4150" stroke-width="1" rx="2" />`,
+        );
+        break;
+      }
       const uri = box.texture ? options.textureUri?.(box.texture.path) : undefined;
       if (uri && !box.texture?.dynamic) {
         const draw = box.draw;
@@ -319,14 +434,20 @@ function drawBox(
       } else {
         out.push(
           `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#2f3440" stroke="#4b5563" stroke-width="1" stroke-dasharray="3 3" />`,
-          `<text x="${round(x + w / 2)}" y="${round(
-            y + h / 2,
-          )}" text-anchor="middle" dominant-baseline="middle" font-size="${round(
-            Math.min(9, Math.max(5, w / 12)),
-          )}" fill="#7c8698" font-family="ui-monospace,Consolas,monospace">${escapeXml(
-            box.texture?.path ?? 'image',
-          )}</text>`,
         );
+        // Unresolved `#binding` textures are not display text — the game
+        // shows nothing until the binding is supplied.
+        if (!/^[#$]/.test(box.texture?.path ?? '')) {
+          out.push(
+            `<text x="${round(x + w / 2)}" y="${round(
+              y + h / 2,
+            )}" text-anchor="middle" dominant-baseline="middle" font-size="${round(
+              Math.min(9, Math.max(5, w / 12)),
+            )}" fill="#7c8698" font-family="ui-monospace,Consolas,monospace">${escapeXml(
+              box.texture?.path ?? 'image',
+            )}</text>`,
+          );
+        }
       }
       break;
     }
@@ -345,11 +466,11 @@ function drawBox(
           )}</text>`,
         );
       }
-      drawText(box, out, key, glyphs);
+      drawText(box, out, key, glyphs, offsetX, offsetY);
       break;
     }
     default: {
-      if (box.text) drawText(box, out, key, glyphs);
+      if (box.text) drawText(box, out, key, glyphs, offsetX, offsetY);
       break;
     }
   }
@@ -441,7 +562,7 @@ export function textSvgFragment(
   const local: LayoutBox = { ...box, x: 0, y: 0 };
   const defs = new Map<number, string>();
   const pieces: string[] = [];
-  if (!drawTextGlyphs(local, pieces, glyphs, defs)) return undefined;
+  if (!drawTextGlyphs(local, pieces, glyphs, 0, 0, defs)) return undefined;
   const w = round(Math.max(box.w, 1));
   const h = round(Math.max(box.h, 1));
   const defMarkup =

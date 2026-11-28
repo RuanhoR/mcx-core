@@ -2,10 +2,11 @@ import type {
   JsonUIAvailability,
   JsonUIDocument,
   JsonUIElement,
+  JsonUIValue,
   JsonUICompileContext,
   JsonUIPluginState,
 } from './types.js';
-import { sanitizeIdentifier } from './parse.js';
+import { sanitizeIdentifier, stringAttr } from './parse.js';
 
 /** Identity helper with full typing for custom availability adapters. */
 export function defineJsonUIAvailability(
@@ -40,8 +41,10 @@ export const serverFormAvailability: JsonUIAvailability = {
     const namespace = sanitizeIdentifier(`${ctx.namespace}_${screen}`);
     const path = `${ctx.uiDir}/${namespace}.json`;
     const panelId = `${ctx.formMarker}${screen}`;
+    const rootBase = stringAttr(ctx.attrs, 'root-base');
     const root: JsonUIElement = {
       type: 'panel',
+      ...(rootBase ? {} : { size: ['100%', '100%'] as JsonUIValue }),
       $panel_id: panelId,
       bindings: [
         { binding_name: '#title_text' },
@@ -51,11 +54,12 @@ export const serverFormAvailability: JsonUIAvailability = {
           target_property_name: '#visible',
         },
       ],
-      controls: ctx.rootControls,
+      ...(ctx.rootControls.length > 0 ? { controls: ctx.rootControls } : {}),
     };
+    const rootKey = rootBase ? `root@${rootBase}` : 'root';
     const document: JsonUIDocument = {
       namespace,
-      root,
+      [rootKey]: root,
       ...ctx.elements,
     };
     // watch rebuilds can emit the same screen again; keep the latest route

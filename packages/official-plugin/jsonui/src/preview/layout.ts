@@ -76,6 +76,24 @@ export interface LayoutOptions {
   variables?: Record<string, JsonUIValue>;
   /** texture pixel sizes for `keep_ratio` (image default true); keyed by path */
   textureSizes?: ((path: string) => [number, number] | undefined) | undefined;
+  /**
+   * Simulated ActionFormData, used to resolve `#title_text`, `#form_text`,
+   * `#form_button_*` and the `form_buttons` collection — the same data the
+   * game injects when a server form is shown. Without it the root panel (whose
+   * visibility is bound to the title marker) is hidden and buttons collapse.
+   */
+  form?: {
+    title?: string;
+    text?: string;
+    buttons?: (string | { text?: string; texture?: string })[];
+
+  };
+  /** Respect the root control's declared size and centre it on the canvas. */
+  frameRoot?: boolean;
+  /** Show control id/type outlines and labels (the "tag layer"). */
+  showTags?: boolean;
+  /** Lang map for translating `namespace.key` text, like the game does. */
+  lang?: Record<string, string>;
 }
 
 /** Vanilla defaults used when a control does not declare an explicit size. */
@@ -148,6 +166,40 @@ function lookupVariable(
 ): JsonUIValue | undefined {
   const key = name.trim().replace(/^\$/, '');
   return Object.hasOwn(vars, key) ? vars[key] : undefined;
+}
+
+/** A simulated ActionFormData button, with optional per-button cell texture. */
+export interface FormButton {
+  text: string;
+  texture?: string;
+}
+
+function formButtons(form: LayoutOptions['form']): FormButton[] {
+  return (form?.buttons ?? []).map(button =>
+    typeof button === 'string'
+      ? { text: button }
+      : { text: button.text ?? '', ...(button.texture ? { texture: button.texture } : {}) },
+  );
+}
+
+/** Binding names the engine supplies for server forms; simulated in preview. */
+const FORM_BINDINGS: Record<string, 'title' | 'text'> = {
+  '#title_text': 'title',
+  '#form_text': 'text',
+};
+
+/** Add simulated form values to the variable scope so `binding_name` refs resolve. */
+function formVars(form: LayoutOptions['form']): Record<string, JsonUIValue> {
+  if (!form) return {};
+  const out: Record<string, JsonUIValue> = {};
+  for (const [binding, key] of Object.entries(FORM_BINDINGS)) {
+    const value = form[key];
+    if (typeof value === 'string') out[binding] = value;
+  }
+  const buttons = formButtons(form);
+  out['#form_button_length'] = buttons.length;
+  out['#collection_length'] = buttons.length;
+  return out;
 }
 
 /** Resolve `$variable` chains (max 8 hops) against the document variables. */
@@ -261,7 +313,64 @@ interface ControlEntry {
   control: JsonUIElement;
 }
 
-function controlEntries(control: JsonUIElement): ControlEntry[] {
+function controlEntries(
+  control: JsonUIElement,
+  form?: LayoutOptions['form'],
+  doc?: Record<string, JsonUIValue>,
+): ControlEntry[] {
+  // Simulate the `form_buttons` collection: the factory's `control_id` points
+  // at a template element; the engine stamps one copy per ActionFormData button.
+  const collection = asString(control['collection_name']);
+  if (collection === 'form_buttons' && form?.buttons?.length && doc) {
+    let template: JsonUIElement | undefined;
+    const itemTemplate = asString(control['grid_item_template']);
+    if (itemTemplate) {
+      const key = itemTemplate.replace(/^@[^.]+\./, '');
+      const found = doc[key];
+      if (found && typeof found === 'object' && !Array.isArray(found)) {
+        template = found as JsonUIElement;
+      }
+    }
+    if (!template) {
+      const factory = control['factory'];
+      if (factory && typeof factory === 'object' && !Array.isArray(factory)) {
+        const ids = (factory as JsonUIElement)['control_ids'];
+        if (ids && typeof ids === 'object' && !Array.isArray(ids)) {
+          for (const value of Object.values(ids as Record<string, JsonUIValue>)) {
+            const ref = asString(value);
+            if (!ref) continue;
+            const key = ref.replace(/^@[^.]+\./, '');
+            const found = doc[key];
+            if (found && typeof found === 'object' && !Array.isArray(found)) {
+              template = found as JsonUIElement;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (template) {
+      const buttons = formButtons(form);
+      return buttons.map((button, i) => {
+        const local: Record<string, JsonUIValue> = {
+          ...(template.variables && typeof template.variables === 'object' && !Array.isArray(template.variables)
+            ? template.variables
+            : {}),
+          '#form_button_text': button.text,
+          '#form_button_length': buttons.length,
+          '#collection_length': buttons.length,
+        };
+        if (button.texture) local['#form_button_texture'] = button.texture;
+        return {
+          id: `form_button_${i}`,
+          control: {
+            ...template,
+            variables: local,
+          } as JsonUIElement,
+        };
+      });
+    }
+  }
   const list = control['controls'];
   if (!Array.isArray(list)) return [];
   const entries: ControlEntry[] = [];
@@ -277,30 +386,77 @@ function controlEntries(control: JsonUIElement): ControlEntry[] {
   return entries;
 }
 
+const LANG_KEY = '__lang';
+
+/** Translate a lang key (`ns.key`) to its text, like the game's localisation. */
+function translateText(
+  text: string,
+  vars: Record<string, JsonUIValue>,
+): string {
+  const lang = vars[LANG_KEY];
+  if (!lang || typeof lang !== 'object' || Array.isArray(lang)) return text;
+  // A lang key has no whitespace/newlines and at least one dot. Rich-text
+  // colour codes (§) mean it is literal text, not a key.
+  if (/\s/.test(text) || !text.includes('.') || text.includes('§')) return text;
+  const value = (lang as Record<string, JsonUIValue>)[text];
+  if (typeof value !== 'string') return text;
+  // .lang files store newlines as the two characters `\n`; the game expands
+  // them when localising, so the preview must too.
+  return value.replace(/\\n/g, '\n');
+}
+
 function textOf(
   control: JsonUIElement,
   vars: Record<string, JsonUIValue>,
 ): LayoutText | undefined {
   let raw = resolveValue(control['text'], vars);
   let dynamic = false;
+  // A literal `#name` is a binding reference; resolve it from the simulated
+  // form scope when available (e.g. #form_text, #form_button_text).
+  if (typeof raw === 'string' && raw.length > 1 && raw.startsWith('#') && Object.hasOwn(vars, raw)) {
+    raw = vars[raw];
+  }
   if (raw === undefined) {
     const bindings = control['bindings'];
     if (Array.isArray(bindings) && bindings.length > 0) {
-      const first = bindings[0];
-      if (first && typeof first === 'object' && !Array.isArray(first)) {
-        const name =
-          asString((first as JsonUIElement)['binding_name_override']) ??
-          asString((first as JsonUIElement)['binding_name']);
-        if (name) {
-          raw = name;
-          dynamic = true;
+      for (const item of bindings) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const binding = item as JsonUIElement;
+        if (asString(binding['binding_type']) === 'collection') continue;
+        const override = asString(binding['binding_name_override']);
+        const name = asString(binding['binding_name']);
+        const target = override ?? name;
+        // Only bindings that actually drive a text property count as text.
+        if (
+          target &&
+          name &&
+          (target === '#text' || target === 'text' || target === name)
+        ) {
+          if (Object.hasOwn(vars, name)) {
+            raw = vars[name];
+            dynamic = false;
+            break;
+          }
+          // An unresolved #binding is not display text — skip it (the game
+          // shows nothing until the binding is supplied).
+          if (name && isReference(name)) continue;
+          if (target) {
+            raw = target;
+            dynamic = false;
+            break;
+          }
         }
       }
     }
   }
-  const text = asString(raw);
+  let text = asString(raw);
   if (text === undefined) return undefined;
-  if (isReference(text)) dynamic = true;
+  if (isReference(text)) {
+    // Unresolved binding names are not display text; the game shows nothing.
+    if (text.startsWith('#') || text.startsWith('$')) return undefined;
+    dynamic = true;
+  }
+  text = translateText(text, vars);
   const scale =
     asNumber(resolveValue(control['font_scale_factor'], vars)) ?? 1;
   const fontName = (
@@ -333,6 +489,38 @@ function textureOf(
   const raw = asString(resolveValue(control['texture'], vars));
   if (!raw) return undefined;
   return { path: raw, dynamic: isReference(raw) };
+}
+
+/**
+ * Apply `bindings` that target a control property via `binding_name_override`
+ * (e.g. `#form_button_texture -> #texture`, `#form_button_text -> #text`).
+ * Collection bindings such as `#collection_length` are NOT text properties and
+ * are skipped here, so they never leak into labels as literal text.
+ */
+function applyBindings(
+  control: JsonUIElement,
+  vars: Record<string, JsonUIValue>,
+): JsonUIElement {
+  const bindings = control['bindings'];
+  if (!Array.isArray(bindings)) return control;
+  const out: JsonUIElement = { ...control };
+  const textProps = new Set(['#text', 'text', 'label_text']);
+  const textureProps = new Set(['#texture', 'texture']);
+  for (const item of bindings) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const binding = item as JsonUIElement;
+    const override = asString(binding['binding_name_override']);
+    const name = asString(binding['binding_name']);
+    if (!override || !name) continue;
+    // Collection bindings carry the per-item texture/text; only skip those
+    // whose override targets a non-visual property (e.g. #collection_length).
+    if (!textProps.has(override) && !textureProps.has(override)) continue;
+    const value = Object.hasOwn(vars, name) ? vars[name] : undefined;
+    if (value === undefined) continue;
+    if (textProps.has(override)) out['text'] = value;
+    else if (textureProps.has(override)) out['texture'] = value;
+  }
+  return out;
 }
 
 function sizePair(
@@ -376,9 +564,31 @@ export function layoutDocument(
       ? (control['variables'] as Record<string, JsonUIValue>)
       : {}),
     ...(options.variables ?? {}),
+    ...formVars(options.form),
+    ...(options.lang ? { [LANG_KEY]: options.lang } : {}),
   };
 
-  const root = layoutControl(rootId, control, options.width, options.height, 0, vars, true, options.textureSizes);
+  // Lay out at the root's declared size, not the canvas size, so children
+  // (e.g. `size=["100%","100%"]` backgrounds) resolve against the panel.
+  const frame: [number, number] = options.frameRoot
+    ? resolveSize(control, 'panel', options.width, options.height, vars, [])
+    : [options.width, options.height];
+  const root = layoutControl(
+    rootId,
+    control,
+    frame[0],
+    frame[1],
+    0,
+    vars,
+    true,
+    options.textureSizes,
+    options.form,
+    document,
+  );
+  if (options.frameRoot) {
+    root.x = Math.round((options.width - root.w) / 2);
+    root.y = Math.round((options.height - root.h) / 2);
+  }
   return { root, width: options.width, height: options.height };
 }
 
@@ -391,10 +601,18 @@ function layoutControl(
   vars: Record<string, JsonUIValue>,
   isRoot = false,
   textureSizes?: LayoutOptions['textureSizes'],
+  form?: LayoutOptions['form'],
+  doc?: Record<string, JsonUIValue>,
 ): LayoutBox {
+  const localVars: Record<string, JsonUIValue> =
+    control['variables'] && typeof control['variables'] === 'object' && !Array.isArray(control['variables'])
+      ? { ...vars, ...(control['variables'] as Record<string, JsonUIValue>) }
+      : vars;
+  vars = localVars;
+  control = applyBindings(control, vars);
   const type = (asString(resolveValue(control['type'], vars)) ?? 'custom').toLowerCase();
   const kind = isRoot ? 'screen' : controlKind(type);
-  const children = controlEntries(control);
+  const children = controlEntries(control, form, doc);
   const size = resolveSize(control, kind, parentW, parentH, vars, children);
 
   const [w, h]: [number, number] = isRoot ? [parentW, parentH] : size;
@@ -408,7 +626,7 @@ function layoutControl(
     for (const entry of children) {
       const childParentW = w;
       const childParentH = h;
-      const box = layoutControl(entry.id, entry.control, childParentW, childParentH, depth + 1, vars, false, textureSizes);
+      const box = layoutControl(entry.id, entry.control, childParentW, childParentH, depth + 1, vars, false, textureSizes, form, doc);
       const extra = resolveLength(
         asArrayPair(entry.control['offset'], vars)[vertical ? 1 : 0],
         vertical ? h : w,
@@ -437,20 +655,18 @@ function layoutControl(
     const rows = Math.max(1, Math.ceil(children.length / cols));
     const cellH = h / rows;
     children.forEach((entry, index) => {
-      const box = layoutControl(entry.id, entry.control, cellW, cellH, depth + 1, vars, false, textureSizes);
+      const box = layoutControl(entry.id, entry.control, cellW, cellH, depth + 1, vars, false, textureSizes, form, doc);
       box.x = (index % cols) * cellW;
       box.y = Math.floor(index / cols) * cellH;
       boxes.push(box);
     });
   } else {
     for (const entry of children) {
-      const box = layoutControl(entry.id, entry.control, w, h, depth + 1, vars, false, textureSizes);
-      const [anchorX, anchorY] = anchorOf(
-        resolveValue(entry.control['anchor_from'], vars),
-      );
-      const [targetX, targetY] = anchorOf(
-        resolveValue(entry.control['anchor_to'], vars),
-      );
+      const box = layoutControl(entry.id, entry.control, w, h, depth + 1, vars, false, textureSizes, form, doc);
+      const fromRaw = resolveValue(entry.control['anchor_from'], vars);
+      const toRaw = resolveValue(entry.control['anchor_to'], vars) ?? fromRaw;
+      const [anchorX, anchorY] = anchorOf(fromRaw);
+      const [targetX, targetY] = anchorOf(toRaw);
       const [offsetX, offsetY] = asArrayPair(entry.control['offset'], vars);
       const dx = resolveLength(offsetX, w, { w: box.w, h: box.h }, vars) ?? 0;
       const dy = resolveLength(offsetY, h, { w: box.w, h: box.h }, vars) ?? 0;

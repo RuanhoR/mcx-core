@@ -21,6 +21,7 @@ export { resolveFilePoint, execEdit } from './fileEdit';
 export { collectExportSources, checkComponentImports } from './importScan';
 export { generateItemTextureJson, generateTerrainTextureJson } from './texture';
 export * from './vm';
+export * from './vmError';
 export {
   MINECRAFT_MOCK,
   MINECRAFT_MOCK_SCOPE,

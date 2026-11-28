@@ -14,10 +14,20 @@ import {
   runMcxTransformedHooks,
 } from '../plugin';
 
-function toMcxError(err: unknown, id: string): { message: string } {
-  return {
-    message: err instanceof Error ? `${err.message} (At ${id})` : String(err),
-  };
+interface McxErrorInfo {
+  message: string;
+  loc?: { line: number; column: number };
+}
+
+function toMcxError(err: unknown, id: string, _source: string = ''): McxErrorInfo {
+  const base = (err as { message?: string })?.message ?? String(err);
+  const vmLoc = (err as { mcxLoc?: { line: number; column: number } })?.mcxLoc;
+  if (vmLoc) {
+    // Pass a structured loc to rolldown: it builds the code frame from the
+    // original .mcx source, which mbler then renders as a beautified error.
+    return { message: base, loc: { line: vmLoc.line, column: vmLoc.column } };
+  }
+  return { message: `${base} (At ${id})` };
 }
 
 export async function transform(
@@ -77,7 +87,9 @@ export async function transform(
   } catch (err) {
     if (plugins.length > 0) {
       const recovered = await runMcxThrowHooks(
-        err instanceof Error ? err : new Error(String(err)),
+        err instanceof Error || (err as { stack?: string })?.stack
+          ? (err as Error)
+          : new Error(String(err)),
         hook,
         plugins,
       );
@@ -85,6 +97,14 @@ export async function transform(
         return applyMcxPluginInjections(recovered, state);
       }
     }
-    context.error(toMcxError(err, id));
+    const info = toMcxError(err, id, source);
+    if (info.loc) {
+      context.error(info.message, {
+        line: info.loc.line,
+        column: info.loc.column,
+      });
+    } else {
+      context.error(info.message);
+    }
   }
 }

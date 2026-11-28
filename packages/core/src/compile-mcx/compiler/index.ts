@@ -3,6 +3,8 @@ import { compileJSFn } from './compileJS';
 import { compileMCXFn } from './compileMCX';
 import { clearScriptLocMappers } from './locMap';
 export { CompileError, makeError, extractLoc, compileJSFn, CompileJS } from './compileJS';
+export { remapScriptLoc, createScriptLocMapper, setScriptLocMapper, clearScriptLocMappers } from './locMap';
+export type { Loc } from './locMap';
 export type { Context } from './compileJS';
 export { compileMCXFn } from './compileMCX';
 export * from './compileData';

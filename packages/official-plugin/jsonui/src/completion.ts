@@ -1,4 +1,8 @@
-import type { McxCompletionContribution } from '@mbler/mcx-types';
+import type {
+  McxCompletionAttribute,
+  McxCompletionContribution,
+  McxCompletionTag,
+} from '@mbler/mcx-types';
 
 /** Attributes shared by `<JsonUi>` and `<Ui type="jsonui">`. */
 const JSONUI_ROOT_ATTRIBUTES = [
@@ -52,6 +56,29 @@ const JSONUI_CONTROL_ATTRIBUTES = [
   },
   { name: 'controls', detail: 'Child controls (inline array)' },
   { name: 'variables', detail: 'Local $variables for this control' },
+  {
+    name: 'preset',
+    detail: 'Compile-time preset that expands into long JSON UI properties',
+    values: ['form_root', 'form_button', 'close_button'],
+  },
+  { name: 'marker', detail: 'Marker id used by the form_root preset visibility binding' },
+  {
+    name: 'bind',
+    detail: 'Shortcut for a game-injected form binding',
+    values: ['form_text', 'form_length', 'form_button_text', 'title_text'],
+  },
+  { name: 'bind-name', detail: 'Shortcut for binding_name, e.g. #foo' },
+  { name: 'bind-to', detail: 'Shortcut for binding_name_override, e.g. #text' },
+  { name: 'bind-collection', detail: 'Shortcut for binding_collection_name, e.g. form_buttons' },
+  { name: 'bind-type', detail: 'Shortcut for a binding type, e.g. collection' },
+  { name: 'base', detail: 'Inherit from a JSON UI control / base definition' },
+  {
+    name: 'style',
+    detail: 'Template style — html enables HTML tags and <style>/<script>',
+    values: ['html', 'jsonui'],
+  },
+  { name: 'class', detail: 'CSS class applied when style="html"' },
+  { name: 'texture', detail: 'Texture reference "@importName" from a png imported in <script>' },
 ];
 
 /** Text-bearing controls add these on top of the control properties. */
@@ -125,14 +152,57 @@ const JSONUI_CONTROLS = [
   'screen',
 ];
 
-const JSONUI_ATTRIBUTE_SETS: Record<
-  string,
-  { name: string; detail?: string }[]
-> = {
+const JSONUI_ATTRIBUTE_SETS: Record<string, McxCompletionAttribute[]> = {
   'jsonui-root': JSONUI_ROOT_ATTRIBUTES,
   'jsonui-control': JSONUI_CONTROL_ATTRIBUTES,
   'jsonui-text': JSONUI_TEXT_ATTRIBUTES,
 };
+
+interface HtmlControlTagDef {
+  name: string;
+  mapped: string;
+  container?: boolean;
+  text?: boolean;
+  collide?: boolean;
+}
+
+const HTML_CONTROL_TAGS: HtmlControlTagDef[] = [
+  { name: 'div', mapped: 'panel', container: true },
+  { name: 'button', mapped: 'button', text: true, collide: true },
+  { name: 'img', mapped: 'image' },
+  { name: 'image', mapped: 'image' },
+  { name: 'span', mapped: 'label', text: true },
+  { name: 'p', mapped: 'label', text: true },
+  { name: 'h1', mapped: 'label', text: true },
+  { name: 'h2', mapped: 'label', text: true },
+  { name: 'h3', mapped: 'label', text: true },
+  { name: 'h4', mapped: 'label', text: true },
+  { name: 'h5', mapped: 'label', text: true },
+  { name: 'h6', mapped: 'label', text: true },
+  { name: 'label', mapped: 'label', text: true, collide: true },
+  { name: 'input', mapped: 'input', collide: true },
+  { name: 'textarea', mapped: 'input' },
+];
+
+const HTML_TAG_NAMES = HTML_CONTROL_TAGS.map(tag => tag.name);
+
+const HTML_CONTROL_COMPLETIONS: McxCompletionTag[] = HTML_CONTROL_TAGS.map(
+  tag => ({
+    name: tag.name,
+    detail: `HTML <${tag.name}> → ${tag.mapped}`,
+    documentation: `With style="html", <${tag.name}> compiles to a JSON UI ${tag.mapped} control.`,
+    ...(tag.container
+      ? { container: true as const, children: HTML_TAG_NAMES }
+      : {}),
+    ...(tag.collide
+      ? {}
+      : {
+          extends: tag.text
+            ? ['jsonui-control', 'jsonui-text']
+            : ['jsonui-control'],
+        }),
+  }),
+);
 
 /**
  * Completion data contributed to the MCX language server: `<JsonUi>` as a root
@@ -176,5 +246,32 @@ export const jsonuiCompletion: McxCompletionContribution = {
         ? ['jsonui-control', 'jsonui-text']
         : ['jsonui-control'],
     })),
+    {
+      name: 'book',
+      detail: 'HTML book block — turns its div children into book pages',
+      container: true,
+      children: HTML_TAG_NAMES,
+      extends: ['jsonui-control'],
+      documentation:
+        'Functional block for style="html". Every direct <div> inside <book> is distributed evenly into the book pages (two pages per spread); any non-div child is automatically wrapped in a <div> before becoming a page.',
+    },
+    ...HTML_CONTROL_COMPLETIONS,
+    {
+      name: 'style',
+      detail: 'Embedded CSS region (style="html")',
+      embedded: {
+        lang: 'css',
+        doc: 'CSS parsed with postcss. .class / #id / tag selectors map color, background-color, border, border-radius, padding, font-size, text-align and opacity onto JSON UI properties.',
+      },
+    },
+    {
+      name: 'script',
+      detail: 'Embedded TypeScript region',
+      embedded: {
+        lang: 'ts',
+        doc: 'Transpiled at compile time. Literal const values feed {{ NAME }} interpolation, and png imports are referenced from templates with texture="@name".',
+      },
+    },
   ],
+  scriptLangs: ['ts', 'js', 'javascript'],
 };

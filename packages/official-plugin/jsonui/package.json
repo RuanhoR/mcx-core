@@ -53,19 +53,40 @@
     "access": "public"
   },
   "scripts": {
-    "build": "rolldown -c",
-    "lint": "eslint src --ext .js,.ts",
-    "lint:fix": "eslint src --ext .js,.ts --fix",
-    "type-check": "tsc --noEmit"
+    "build": "rolldown -c && pnpm build:frontend",
+    "build:frontend": "vite build --config frontend/vite.config.ts",
+    "dev:frontend": "vite --config frontend/vite.config.ts",
+    "lint": "eslint src --ext .js,.ts && pnpm lint:frontend",
+    "lint:fix": "eslint src --ext .js,.ts --fix && pnpm lint:frontend:fix",
+    "lint:frontend": "eslint frontend --ext .js,.ts,.vue -c frontend/eslint.config.js",
+    "lint:frontend:fix": "eslint frontend --ext .js,.ts,.vue -c frontend/eslint.config.js --fix",
+    "type-check": "tsc --noEmit && pnpm type-check:frontend",
+    "type-check:frontend": "vue-tsc --noEmit -p frontend/tsconfig.json"
   },
   "dependencies": {
+    "@babel/generator": "7.28.5",
+    "@babel/parser": "7.28.5",
+    "@babel/types": "7.28.6",
+    "@mbler/mcx-core": "workspace:*",
     "@mbler/mcx-types": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^25.6.0",
+    "@vitejs/plugin-vue": "^6.0.11",
+    "@vue/tsconfig": "^0.9.1",
+    "cac": "7.0.0",
+    "eslint-plugin-vue": "^10.12.1",
+    "globals": "^17.14.0",
+    "mri": "^1.2.0",
+    "postcss": "^8.5.33",
     "rolldown": "^1.2.0",
     "rolldown-plugin-dts": "^0.25.2",
+    "sharp": "0.35.5",
     "typescript": "5.9.3",
-    "vitest": "^4.1.8"
+    "vite": "^7.3.6",
+    "vitest": "^4.1.8",
+    "vue": "^3.5.46",
+    "vue-eslint-parser": "^10.4.2",
+    "vue-tsc": "^3.3.14"
   }
 }

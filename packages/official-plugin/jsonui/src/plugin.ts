@@ -1,4 +1,8 @@
 import type { McxPlugin, McxPluginContext, McxTagNode } from '@mbler/mcx-types';
+import { compiler } from '@mbler/mcx-core';
+import { parse as parseScriptAst } from '@babel/parser';
+import * as t from '@babel/types';
+import { generate as generateAst } from '@babel/generator';
 import type {
   JsonUICompileContext,
   JsonUIOutputFile,
@@ -26,46 +30,66 @@ import {
 
 const MISSING_SCRIPT_RE = /mcx must has a script|not found mcx script tag/i;
 
-/** `<script>` block of a jsonui file, already split from the template. */
+/** `<script>` block of a jsonui file, read from the compiler's own output. */
 export interface JsonUiScript {
+  /** Raw source text (imports + literals intact, for asset/template scanning). */
+  raw: string;
+  /** Transpiled JavaScript body (from the compiler's `strLoc.script`). */
   code: string;
   /** `lang` attribute, lower-cased; defaults to `ts` like the compiler does */
   lang: string;
 }
 
-const SCRIPT_RE = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/i;
-
-/** Pull the `<script>` block out of a `.mcx` source, if there is one. */
-export function extractScript(source: string): JsonUiScript | undefined {
-  const match = SCRIPT_RE.exec(source);
-  if (!match) return undefined;
-  const code = (match[2] ?? '').trim();
-  if (!code) return undefined;
-  const lang = /lang\s*=\s*["']?([\w-]+)/i.exec(match[1] ?? '')?.[1] ?? 'ts';
-  return { code, lang: lang.toLowerCase() };
-}
-
 /**
- * The plugin short-circuits the built-in transform, so the script block never
- * reaches the MCX transpiler — run it through TypeScript here instead.
+ * Read the `<script>` from `compileMCXFn`'s compiled artifact instead of a
+ * regex over the raw source. The compiled AST's script node carries the exact
+ * raw text (for PNG imports / template literals), while `strLoc.script` is the
+ * already-transpiled JS body the compiler produced.
  */
-function transpileScript(hook: McxPluginContext, script: JsonUiScript): string {
-  if (script.lang === 'js' || script.lang === 'javascript') return script.code;
-  const ts = hook.opt?.ts;
-  if (!ts) return script.code;
-  return ts.transpileModule(script.code, {
-    compilerOptions: {
-      target: ts.ScriptTarget.ES2022,
-      module: ts.ModuleKind.ESNext,
-      sourceMap: false,
-    },
-    fileName: hook.id.replace(/\.mcx$/i, '.ts'),
-    reportDiagnostics: false,
-  }).outputText;
+export function extractScript(source: string): JsonUiScript | undefined {
+  let compiled: ReturnType<typeof compiler.compileMCXFn>;
+  try {
+    compiled = compiler.compileMCXFn(source);
+  } catch {
+    return undefined;
+  }
+  const scriptNode = compiled.raw.find(node => node.name === 'script');
+  if (!scriptNode) return undefined;
+  const raw = scriptNode.content
+    .filter(child => 'data' in child && typeof child.data === 'string')
+    .map(child => (child as { data: string }).data)
+    .join('')
+    .trim();
+  if (!raw) return undefined;
+  const rawLang = scriptNode.arr['lang'];
+  const lang = typeof rawLang === 'string' ? rawLang.toLowerCase() : 'ts';
+  const code = compiled.strLoc.script
+    .replace(/^\/\/# sourceMappingURL=.*$/gm, '')
+    .trim();
+  return { raw, code, lang };
 }
 
-function generateModule(meta: JsonUIRuntimeMeta, script?: string): string {
-  const init = JSON.stringify({
+/** Convert a JSON-serializable value into a Babel expression. */
+function valueToExpression(value: unknown): t.Expression {
+  if (value === null) return t.nullLiteral();
+  if (Array.isArray(value)) {
+    return t.arrayExpression(value.map(item => valueToExpression(item)));
+  }
+  if (typeof value === 'object') {
+    const props = Object.entries(value as Record<string, unknown>).map(
+      ([key, val]) =>
+        t.objectProperty(t.stringLiteral(key), valueToExpression(val)),
+    );
+    return t.objectExpression(props);
+  }
+  if (typeof value === 'string') return t.stringLiteral(value);
+  if (typeof value === 'number') return t.numericLiteral(value);
+  if (typeof value === 'boolean') return t.booleanLiteral(value);
+  return t.identifier('undefined');
+}
+
+function generateModule(meta: JsonUIRuntimeMeta, script?: JsonUiScript): string {
+  const init = valueToExpression({
     availability: meta.availability,
     namespace: meta.namespace,
     root: meta.root,
@@ -75,26 +99,94 @@ function generateModule(meta: JsonUIRuntimeMeta, script?: string): string {
     files: meta.files,
     document: meta.document,
   });
-  return [
-    `import { JSONUIComponent } from '@mbler/mcx-plugin-jsonui/component';`,
-    `const __mcx_jsonui = new JSONUIComponent(${init});`,
-    `export { JSONUIComponent };`,
-    `export const jsonui = __mcx_jsonui;`,
-    `export default {`,
-    `  type: 'jsonui',`,
-    `  availability: ${JSON.stringify(meta.availability)},`,
-    `  namespace: ${JSON.stringify(meta.namespace)},`,
-    `  root: ${JSON.stringify(meta.root)},`,
-    `  target: ${JSON.stringify(meta.target ?? null)},`,
-    `  path: ${JSON.stringify(meta.path ?? null)},`,
-    `  formTitle: ${JSON.stringify(meta.formTitle ?? null)},`,
-    `  files: ${JSON.stringify(meta.files)},`,
-    `  document: __mcx_jsonui.document,`,
-    `  jsonui: __mcx_jsonui,`,
-    `};`,
-    ...(script ? ['', '// ---- <script> ----', script] : []),
-    '',
-  ].join('\n');
+
+  const stmts: t.Statement[] = [
+    t.importDeclaration(
+      [
+        t.importSpecifier(
+          t.identifier('JSONUIComponent'),
+          t.identifier('JSONUIComponent'),
+        ),
+      ],
+      t.stringLiteral('@mbler/mcx-plugin-jsonui/component'),
+    ),
+    t.variableDeclaration('const', [
+      t.variableDeclarator(
+        t.identifier('__mcx_jsonui'),
+        t.newExpression(t.identifier('JSONUIComponent'), [init]),
+      ),
+    ]),
+    t.exportNamedDeclaration(null, [
+      t.exportSpecifier(
+        t.identifier('JSONUIComponent'),
+        t.identifier('JSONUIComponent'),
+      ),
+    ]),
+    t.exportNamedDeclaration(
+      t.variableDeclaration('const', [
+        t.variableDeclarator(
+          t.identifier('jsonui'),
+          t.identifier('__mcx_jsonui'),
+        ),
+      ]),
+      [],
+    ),
+    t.exportDefaultDeclaration(
+      t.objectExpression([
+        t.objectProperty(t.identifier('type'), t.stringLiteral('jsonui')),
+        t.objectProperty(
+          t.identifier('availability'),
+          t.stringLiteral(meta.availability),
+        ),
+        t.objectProperty(
+          t.identifier('namespace'),
+          t.stringLiteral(meta.namespace),
+        ),
+        t.objectProperty(t.identifier('root'), t.stringLiteral(meta.root)),
+        t.objectProperty(
+          t.identifier('target'),
+          meta.target !== undefined
+            ? t.stringLiteral(meta.target)
+            : t.nullLiteral(),
+        ),
+        t.objectProperty(
+          t.identifier('path'),
+          meta.path !== undefined ? t.stringLiteral(meta.path) : t.nullLiteral(),
+        ),
+        t.objectProperty(
+          t.identifier('formTitle'),
+          meta.formTitle !== undefined
+            ? t.stringLiteral(meta.formTitle)
+            : t.nullLiteral(),
+        ),
+        t.objectProperty(
+          t.identifier('files'),
+          valueToExpression(meta.files),
+        ),
+        t.objectProperty(
+          t.identifier('document'),
+          t.memberExpression(
+            t.identifier('__mcx_jsonui'),
+            t.identifier('document'),
+          ),
+        ),
+        t.objectProperty(
+          t.identifier('jsonui'),
+          t.identifier('__mcx_jsonui'),
+        ),
+      ]),
+    ),
+  ];
+  if (script && script.code) {
+    const parsed = parseScriptAst(script.code, { sourceType: 'module' });
+    stmts.push(...parsed.program.body);
+  }
+
+  return (
+    generateAst(t.program(stmts, [], 'module'), {
+      jsescOption: { quotes: 'single' },
+    }).code + '\n'
+  );
 }
 
 function findJsonUiNode(hook: McxPluginContext): McxTagNode | undefined {
@@ -137,28 +229,19 @@ export function jsonUiPlugin(options: JsonUIPluginOptions = {}): McxPlugin {
     }
   };
 
-  /**
-   * Script code appended to the generated module. It shares the module scope,
-   * so it can reach `jsonui` / `JSONUIComponent` and build bindings with the
-   * Molang helpers from `@mbler/mcx-component`.
-   */
-  const resolveScript = (hook: McxPluginContext): string | undefined => {
+  const compile = (hook: McxPluginContext, root: UiNode): string => {
     const script = extractScript(hook.source);
-    if (!script) return undefined;
-    if (/export\s+default\b/.test(script.code)) {
+    if (script && /export\s+default\b/.test(script.raw)) {
       hook.error(
         '[jsonui]: <script> must not use `export default` — the jsonui module already exports the document (use named exports)',
       );
     }
-    return transpileScript(hook, script);
-  };
-
-  const compile = (hook: McxPluginContext, root: UiNode): string => {
     const parts = buildDocument(root, {
       hookId: hook.id,
       ...(options.namespace !== undefined
         ? { namespace: options.namespace }
         : {}),
+      ...(script !== undefined ? { script: script.raw } : {}),
     });
     const attrs = parts.attrs;
     const availability =
@@ -240,7 +323,7 @@ export function jsonUiPlugin(options: JsonUIPluginOptions = {}): McxPlugin {
       files: [...new Set([...written, ...uiDefs])],
       document: parts.document,
     };
-    return generateModule(meta, resolveScript(hook));
+    return generateModule(meta, script);
   };
 
   return {
@@ -255,7 +338,8 @@ export function jsonUiPlugin(options: JsonUIPluginOptions = {}): McxPlugin {
       return compile(hook, nodeFromMcx(node));
     },
     onThrow(error, hook) {
-      if (!MISSING_SCRIPT_RE.test(error.message)) return undefined;
+      const message = (error as { message?: string })?.message ?? String(error);
+      if (!MISSING_SCRIPT_RE.test(message)) return undefined;
       const root = parseUiFromSource(hook.source);
       if (!root) return undefined;
       return compile(hook, root);

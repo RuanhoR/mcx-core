@@ -1,7 +1,11 @@
 import * as Module from 'node:module';
 import * as vm from 'node:vm';
 import * as t from '@babel/types';
-import { transformESMToCJS } from './cjsTransform';
+import {
+  transformESMToCJS,
+  transformESMToCJSWithMap,
+} from './cjsTransform';
+import { attachVmErrorLocation } from './vmError';
 import { getFs } from '../state';
 import { resolveSync } from '../compile-mcx/compiler/resolve';
 import ts from 'typescript';
@@ -45,10 +49,23 @@ export class RunScript {
         const dataUrl = `data:application/javascript;charset=utf-8,${encodeURIComponent(processedCode)}`;
         return await import(dataUrl);
       } else if (esmExecMethod == execESMMethod.transformCjs) {
-        const compiledCode = transformESMToCJS(code, transformCjsHook);
+        const { code: compiledCode, map } = transformESMToCJSWithMap(
+          code,
+          transformCjsHook,
+        );
         const script = new vm.Script(compiledCode, { filename: this.filePath });
-        const rel = script.runInContext(this._context);
-        return this._context.exports || rel;
+        try {
+          const rel = script.runInContext(this._context);
+          return this._context.exports || rel;
+        } catch (err) {
+          throw attachVmErrorLocation(
+            err,
+            this.filePath,
+            (err as { stack?: string })?.stack,
+            map,
+            code,
+          );
+        }
       } else if (esmExecMethod == execESMMethod.runInVm) {
         if (typeof vm.SourceTextModule !== 'function') {
           throw new Error('[exec esm]: not support vm.SourceTextModule');

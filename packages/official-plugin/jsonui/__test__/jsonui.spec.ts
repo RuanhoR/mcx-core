@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import ts from 'typescript';
 import type { McxPlugin } from '@mbler/mcx-types';
-import * as MCX from '../../../core/src/index.js';
+import * as MCX from '@mbler/mcx-core';
 import { Molang } from '../../../mcx-component/src/index.js';
 import {
   defineJsonUIAvailability,
@@ -99,7 +99,7 @@ describe('@mbler/mcx-plugin-jsonui', () => {
     expect(code).toContain('@mbler/mcx-plugin-jsonui/component');
     expect(code).toContain('JSONUIComponent');
     expect(code).toContain("type: 'jsonui'");
-    expect(code).toContain('"target":"shop"');
+    expect(code).toContain("target: 'shop'");
 
     const doc = readJson('ui/shop.json');
     expect(doc['namespace']).toBe('shop');
@@ -133,7 +133,7 @@ describe('@mbler/mcx-plugin-jsonui', () => {
       'inventory.mcx',
     );
     await plugin.onBuildEnd?.();
-    expect(code).toContain('"namespace":"inventory"');
+    expect(code).toContain("namespace: 'inventory'");
     expect(exists('ui/inventory.json')).toBe(true);
     expect(readJson('ui/inventory.json')['namespace']).toBe('inventory');
   });
@@ -160,7 +160,7 @@ describe('@mbler/mcx-plugin-jsonui', () => {
     const factories = modifications[0]?.['value'] as Array<
       Record<string, unknown>
     >;
-    expect(factories[0]?.['mbler_form_factory_shop']).toBeDefined();
+    expect(factories[0]?.['shop_shop_bridge']).toBeDefined();
     expect(readJson('ui/_ui_defs.json')['ui_defs']).toContain(
       'ui/server_form.json',
     );
@@ -357,16 +357,35 @@ describe('jsonui editor completion', () => {
 });
 
 describe('jsonui <script> support', () => {
-  it('extracts the script block and its lang', () => {
-    expect(extractScript('<script lang="js">const a = 1</script>')).toEqual({
-      code: 'const a = 1',
-      lang: 'js',
-    });
-    expect(extractScript('<script>export const a = 1</script>')).toEqual({
-      code: 'export const a = 1',
-      lang: 'ts',
-    });
+  it('extracts the script block and its lang from the compiler artifact', () => {
+    const js = extractScript('<script lang="js">const a = 1</script>');
+    expect(js?.lang).toBe('js');
+    expect(js?.raw).toBe('const a = 1');
+    const ts = extractScript('<script>export const a = 1</script>');
+    expect(ts?.lang).toBe('ts');
+    expect(ts?.raw).toBe('export const a = 1');
     expect(extractScript('<script>   </script>')).toBeUndefined();
+    expect(extractScript('<Ui type="jsonui" />')).toBeUndefined();
+  });
+
+  it('reads the script from the compiler artifact (raw + transpiled)', () => {
+    const source = [
+      '<Ui type="jsonui" target="hud" availability="file">',
+      '  <label id="hp" text="HP" />',
+      '</Ui>',
+      '<script lang="ts">',
+      '  import foo from "./assets/ui/x.png";',
+      '  const x: number = 1;',
+      '</script>',
+    ].join('\n');
+    const script = extractScript(source);
+    expect(script).toBeDefined();
+    expect(script!.lang).toBe('ts');
+    // raw keeps the import for asset scanning.
+    expect(script!.raw).toContain('import foo from "./assets/ui/x.png"');
+    // code is the compiler's transpiled body (types stripped, no sourcemap).
+    expect(script!.code).toContain('const x = 1');
+    expect(script!.code).not.toContain('sourceMappingURL');
     expect(extractScript('<Ui type="jsonui" />')).toBeUndefined();
   });
 

@@ -1,6 +1,8 @@
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { buildDocument, parseUiFromSource, stringAttr } from '../parse.js';
+import { compiler } from '@mbler/mcx-core';
 import type { JsonUIDocument, JsonUIValue, UiChild, UiNode } from '../types.js';
 
 export interface PreviewScreen {
@@ -68,6 +70,8 @@ export interface PreviewCollection {
   problems: PreviewProblem[];
   tree: PreviewTreeDir;
   textureRoots: PreviewTextureRoot[];
+  /** lang key → translated string, loaded from the project's texts/ dirs */
+  lang: Record<string, string>;
 }
 
 const SKIP_DIRS = new Set([
@@ -195,6 +199,20 @@ function findTextureRoots(root: string): PreviewTextureRoot[] {
     }
   };
   visit(root, 0);
+  // The project's own `resources/` holds source textures before the build
+  // generates a manifest into dist/res (hidden by `dist` in SKIP_DIRS).
+  const ownResources = path.join(root, 'resources');
+  if (
+    !found.some(entry => path.resolve(entry.dir) === path.resolve(ownResources))
+  ) {
+    try {
+      if (fs.statSync(ownResources).isDirectory()) {
+        found.unshift({ dir: ownResources, name: 'resources' });
+      }
+    } catch {
+      /* no resources/ dir */
+    }
+  }
   return found;
 }
 
@@ -246,16 +264,68 @@ function buildTree(screens: PreviewScreen[]): PreviewTreeDir {
   return tree;
 }
 
-export interface CollectOptions {
-  /** only keep this absolute file (single file preview) */
-  only?: string;
-}
-
 /**
  * Scan a project for `<Ui type="jsonui">` files and compile each of them into a
  * JSON UI document, without running the MCX compiler or touching the output
  * resource pack. That keeps the preview instant and side effect free.
  */
+export interface CollectOptions {
+  /** only keep this absolute file (single file preview) */
+  only?: string;
+  /** extra texture roots (e.g. vanilla textures from the game directory) */
+  textureRoots?: PreviewTextureRoot[];
+}
+
+/** Load `*.lang` files from a directory into a flat key→value map. */
+function loadLangDir(dir: string, out: Record<string, string>): void {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || !/\.lang$/i.test(entry.name)) continue;
+    try {
+      const text = fs.readFileSync(path.join(dir, entry.name), 'utf-8');
+      for (const line of text.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const eq = trimmed.indexOf('=');
+        if (eq < 0) continue;
+        const key = trimmed.slice(0, eq).trim();
+        const value = trimmed.slice(eq + 1).trim();
+        if (key) out[key] = value;
+      }
+    } catch {
+      /* skip unreadable lang files */
+    }
+  }
+}
+
+function findLangDirs(root: string): string[] {
+  const found: string[] = [];
+  const visit = (dir: string, depth: number): void => {
+    if (depth > 4) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    if (entries.some((e) => e.isDirectory() && e.name === 'texts')) {
+      found.push(path.join(dir, 'texts'));
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory() && !SKIP_DIRS.has(entry.name)) {
+        visit(path.join(dir, entry.name), depth + 1);
+      }
+    }
+  };
+  visit(root, 0);
+  return found;
+}
+
 export function collectScreens(
   root: string,
   options: CollectOptions = {},
@@ -296,12 +366,39 @@ export function collectScreens(
         });
         continue;
       }
-      const parts = buildDocument(node, { hookId: relative });
+      let scriptText: string | undefined;
+      try {
+        const compiled = compiler.compileMCXFn(source);
+        const scriptNode = compiled.raw.find(n => n.name === 'script');
+        if (scriptNode) {
+          scriptText = scriptNode.content
+            .filter(c => 'data' in c && typeof c.data === 'string')
+            .map(c => (c as { data: string }).data)
+            .join('')
+            .trim();
+        }
+      } catch {
+        /* preview: fall back to no script if the source cannot be compiled */
+      }
+      const parts = buildDocument(node, {
+        hookId: relative,
+        ...(scriptText !== undefined ? { script: scriptText } : {}),
+      });
       const warnings: PreviewWarning[] = [];
       scanWarnings(node, relative, warnings);
       const availability =
         stringAttr(parts.attrs, 'availability', 'avail', 'use') ?? 'file';
       const target = stringAttr(parts.attrs, 'target');
+      // For server_form the compiler emits a dedicated `root` panel and keeps
+      // template elements (e.g. grid_item_template) as top-level definitions.
+      // Mirror that here so the preview doesn't render templates as stray rows.
+      if (
+        availability === 'server_form' &&
+        parts.document['root'] &&
+        typeof parts.document['root'] === 'object'
+      ) {
+        parts.rootId = 'root';
+      }
       const rootControl = parts.document[parts.rootId];
       const rootType =
         rootControl && typeof rootControl === 'object' && !Array.isArray(rootControl)
@@ -339,7 +436,12 @@ export function collectScreens(
     screens,
     problems,
     tree: buildTree(screens),
-    textureRoots: findTextureRoots(absoluteRoot),
+    textureRoots: [...findTextureRoots(absoluteRoot), ...(options.textureRoots ?? [])],
+    lang: (() => {
+      const out: Record<string, string> = {};
+      for (const dir of findLangDirs(absoluteRoot)) loadLangDir(dir, out);
+      return out;
+    })(),
   };
 }
 

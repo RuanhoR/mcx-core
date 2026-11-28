@@ -32,6 +32,7 @@
     "@babel/generator": "7.28.5",
     "@babel/parser": "7.28.5",
     "@babel/types": "7.28.6",
+    "@jridgewell/trace-mapping": "0.3.31",
     "@mbler/mcx-types": "workspace:*",
     "@volar/language-core": "^2.4.28",
     "@vue/compiler-core": "^3.5.39",

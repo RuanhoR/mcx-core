@@ -49,5 +49,6 @@ export {
   textWidth,
   usesUnifont,
 } from './font/metrics.js';
+export { simulatedForm } from './form.js';
 export { startPreviewServer } from './server.js';
 export type { PreviewServerHandle, PreviewServerOptions } from './server.js';

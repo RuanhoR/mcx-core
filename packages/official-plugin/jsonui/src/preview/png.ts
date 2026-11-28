@@ -600,6 +600,8 @@ function drawBox(
 export interface PngRenderOptions {
   result: LayoutResult;
   background?: 'checker' | 'dark' | 'transparent';
+  /** raw PNG/SVG/JPEG bytes to draw behind the UI (e.g. a game screenshot) */
+  backgroundImage?: Buffer;
   /** pixel density multiplier (1 = logical pixels) */
   scale?: number;
   /** Unifont bitmaps (codepoint → hex rows); text falls back without them */

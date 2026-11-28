@@ -121,6 +121,35 @@ describe('RunScript: nested relative module resolution', () => {
   });
 });
 
+describe('VM runtime error mapping', () => {
+  it('maps a thrown runtime error back to the original .mcx line', async () => {
+    const dir = await makeTempDir();
+    const filePath = join(dir, 'entry.mcx');
+    const mcxSource = [
+      '<script lang="ts">',
+      'const a: number = 1;',
+      'function boom() { throw new TypeError("BAD!"); }',
+      'boom();',
+      'export const x = a;',
+      '</script>',
+      '<Component><items><item id="x.json">x</item></items></Component>',
+    ].join('\n');
+    const { compileMCXFn } = await import('../src/compile-mcx/compiler');
+    const compiled = compileMCXFn(mcxSource);
+    const run = new RunScript(filePath, 'esm');
+    try {
+      await run.run(compiled.strLoc.script, execESMMethod.transformCjs);
+      expect.fail('should throw');
+    } catch (err) {
+      const loc = (err as { mcxLoc?: { line: number; column: number } }).mcxLoc;
+      expect(loc).toBeDefined();
+      // The throw lives on .mcx line 3 (`function boom ...`).
+      expect(loc!.line).toBe(3);
+      expect((err as Error).message).toBe('BAD!');
+    }
+  });
+});
+
 describe('minecraftMock', () => {
   it('should return stubs for arbitrary member access', () => {
     const value = (

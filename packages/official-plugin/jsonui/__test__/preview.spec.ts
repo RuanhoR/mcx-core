@@ -243,7 +243,7 @@ describe('layoutDocument', () => {
     expect(image?.draw).toEqual({ x: 10, y: 0, w: 20, h: 10 });
   });
 
-  it('marks binding text as dynamic', () => {
+  it('omits unresolved binding text instead of leaking the binding name', () => {
     const collection = collectScreens(projectDir);
     const shop = collection.screens.find(screen => screen.name === 'shop');
     if (!shop) throw new Error('missing shop');
@@ -252,9 +252,7 @@ describe('layoutDocument', () => {
       height: 200,
     });
     const hint = result.root.children.find(child => child.id === 'hint');
-    expect(hint?.text?.text).toBe('#hint_text');
-    expect(hint?.text?.dynamic).toBe(true);
-    expect(hint?.text?.color).toBe('rgba(255, 204, 51, 1)');
+    expect(hint?.text).toBeUndefined();
   });
 });
 
@@ -271,7 +269,7 @@ describe('renderSvg', () => {
     expect(svg).toContain('width="800" height="400"');
     expect(svg).toContain('>Buy<');
     expect(svg).toContain('>Sell<');
-    expect(svg).toContain('#hint_text');
+    expect(svg).not.toContain('#hint_text');
     expect(svg.startsWith('<svg')).toBe(true);
     expect(svg).toContain('<rect');
   });
@@ -432,5 +430,82 @@ describe('preview cli', () => {
     expect(parseArgs([]).port).toBe(DEFAULT_PORT);
     expect(parseArgs(['-h']).help).toBe(true);
     expect(parseArgs(['-v']).version).toBe(true);
+  });
+});
+
+describe('gomoku board preview (game render + tag layer)', () => {
+  const BOARD_DOC = path.resolve(
+    'D:/CodeUse/mcbe/mcx-example-addon/Gomoku/dist/res/ui/gomoku_board_board.json',
+  );
+
+  function findImage(box: { id: string; kind: string; texture?: { path: string; dynamic: boolean }; children: unknown[] }): { path: string; dynamic: boolean } | undefined {
+    if (box.kind === 'image' && box.texture) return box.texture;
+    for (const child of box.children as typeof box[]) {
+      const found = findImage(child);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  it('simulates 225 board cells with per-cell textures and the marker title', async () => {
+    const { simulatedForm } = await import('../src/preview/form.js');
+    const { renderSvg } = await import('../src/preview/svg.js');
+    const doc = JSON.parse(fs.readFileSync(BOARD_DOC, 'utf-8')) as Record<string, JsonUIValue>;
+    const form = simulatedForm(
+      {
+        id: 'behavior/scripts/board.mcx',
+        relative: 'behavior/scripts/board.mcx',
+        name: 'board',
+        namespace: 'gomoku_board',
+        rootId: 'root',
+        type: 'panel',
+        availability: 'server_form',
+        target: 'board',
+        warnings: 0,
+        document: doc,
+      } as never,
+      new URLSearchParams(),
+      {},
+    );
+    expect(form.title).toBe('gomoku:board');
+    expect(form.buttons).toHaveLength(225);
+    expect(form.buttons[0]).toMatchObject({ texture: 'textures/ui/cell_empty' });
+
+    const result = layoutDocument(doc, 'root', {
+      width: 960,
+      height: 540,
+      frameRoot: true,
+      form,
+    });
+    // root declares 100% size, so frameRoot stretches it to the whole canvas
+    expect(result.root.w).toBe(960);
+    expect(result.root.h).toBe(540);
+    expect(result.root.x).toBe(0);
+    expect(result.root.y).toBe(0);
+
+    // the per-cell texture binding resolves to a literal path (not dynamic)
+    const images: { path: string; dynamic: boolean }[] = [];
+    (function walk(box: { kind: string; texture?: { path: string; dynamic: boolean }; children: unknown[] }) {
+      if (box.kind === 'image' && box.texture) images.push(box.texture);
+      for (const child of box.children as typeof box[]) walk(child);
+    })(result.root as never);
+    expect(images.some(image => image.path === 'textures/ui/cell_empty' && !image.dynamic)).toBe(true);
+
+    const svg = renderSvg({
+      result,
+      background: 'dark',
+      textureUri: () => 'data:image/png;base64,AAAA',
+    });
+    expect(svg).toContain('<image');
+    expect(svg).not.toContain('#collection_length');
+
+    const tagged = renderSvg({
+      result,
+      background: 'dark',
+      showTags: true,
+      textureUri: () => 'data:image/png;base64,AAAA',
+    });
+    expect(tagged).toContain('data-id=');
+    expect(tagged.length).toBeGreaterThan(svg.length);
   });
 });

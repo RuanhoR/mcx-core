@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import mri from 'mri';
 import { startPreviewServer } from './preview/server.js';
 
 const useColor = process.stdout.isTTY && !process.env['NO_COLOR'];
@@ -49,6 +50,7 @@ interface ParsedArgs {
   width: number;
   height: number;
   watch: boolean;
+  background?: string;
   open: boolean;
   help: boolean;
   version: boolean;
@@ -82,76 +84,60 @@ export function parseArgs(argv: string[]): ParsedArgs {
     help: false,
     version: false,
   };
-  const positional: string[] = [];
-  const next = (index: number): string | undefined => argv[index + 1];
 
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index] ?? '';
-    if (arg === '--') break;
-    if (arg === '-h' || arg === '--help') {
-      parsed.help = true;
-      continue;
-    }
-    if (arg === '-v' || arg === '--version') {
-      parsed.version = true;
-      continue;
-    }
-    const [flag, inlineValue] = arg.includes('=')
-      ? [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)]
-      : [arg, undefined];
-    const takeValue = (): string | undefined => {
-      if (inlineValue !== undefined) return inlineValue;
-      const value = next(index);
-      if (value !== undefined) index += 1;
-      return value;
-    };
-    if (flag === '-p' || flag === '--port') {
-      const value = Number.parseInt(takeValue() ?? '', 10);
-      if (Number.isFinite(value) && value >= 0) parsed.port = value;
-      continue;
-    }
-    if (flag === '-H' || flag === '--host') {
-      const value = takeValue();
-      if (value) parsed.host = value;
-      continue;
-    }
-    if (flag === '-s' || flag === '--size') {
-      const value = takeValue() ?? '';
-      const match = /^(\d+)\s*[x×]\s*(\d+)$/i.exec(value.trim());
-      if (match) {
-        parsed.width = Number.parseInt(match[1] ?? '960', 10);
-        parsed.height = Number.parseInt(match[2] ?? '540', 10);
-      }
-      continue;
-    }
-    if (flag === '-w' || flag === '--watch') {
-      parsed.watch = true;
-      continue;
-    }
-    if (flag === '--no-watch') {
-      parsed.watch = false;
-      continue;
-    }
-    if (flag === '-o' || flag === '--open') {
-      parsed.open = true;
-      continue;
-    }
-    if (flag === '--no-open') {
-      parsed.open = false;
-      continue;
-    }
-    if (arg.startsWith('-')) continue;
-    positional.push(arg);
+  const opts = mri(argv, {
+    alias: { p: 'port', H: 'host', s: 'size', w: 'watch', o: 'open', b: 'background' },
+    boolean: ['watch', 'open', 'help', 'version'],
+    string: ['host', 'size', 'background'],
+    default: {
+      port: DEFAULT_PORT,
+      host: DEFAULT_HOST,
+      size: '960x540',
+      watch: true,
+      open: true,
+    },
+  }) as Record<string, string | number | boolean | string[] | undefined>;
+  const positionals = Array.isArray(opts['_']) ? opts['_'] as string[] : [];
+  const aliases = new Map([
+    ['serve', 'preview'],
+    ['dev', 'preview'],
+  ]);
+  const first = positionals[0];
+  const command = first ? (aliases.get(first) ?? first) : 'preview';
+  if (argv.includes('-h') || argv.includes('--help')) parsed.help = true;
+  if (argv.includes('-v') || argv.includes('--version')) parsed.version = true;
+
+  if (command === 'help') {
+    parsed.command = 'help';
+    return parsed;
+  }
+  if (command !== 'preview') {
+    parsed.command = command;
+    parsed.dir = positionals[0];
+    return parsed;
   }
 
-  const [first, ...rest] = positional;
-  if (first && ['preview', 'serve', 'dev'].includes(first)) {
-    parsed.command = 'preview';
-    parsed.dir = rest[0];
-  } else if (first) {
-    parsed.command = first;
-    parsed.dir = rest[0];
+  parsed.command = 'preview';
+  const dir = positionals[0] === 'preview' ? positionals[1] : positionals[0];
+  parsed.dir = dir;
+  const port = Number(opts['port']);
+  if (Number.isFinite(port) && port >= 0) parsed.port = port;
+  const host = opts['host'];
+  if (typeof host === 'string' && host) parsed.host = host;
+  const size = opts['size'];
+  if (typeof size === 'string') {
+    const match = /^(\d+)\s*[x×]\s*(\d+)$/i.exec(size.trim());
+    if (match) {
+      parsed.width = Number.parseInt(match[1] ?? '960', 10);
+      parsed.height = Number.parseInt(match[2] ?? '540', 10);
+    }
   }
+  if (opts['no-watch'] === true) parsed.watch = false;
+  if (opts['watch'] === false) parsed.watch = false;
+  if (opts['no-open'] === true) parsed.open = false;
+  if (opts['open'] === false) parsed.open = false;
+  const background = opts['background'];
+  if (typeof background === 'string') parsed.background = background;
   return parsed;
 }
 
@@ -206,6 +192,7 @@ export async function run(argv: string[]): Promise<number> {
       height: args.height,
       watch: args.watch,
       ...(only ? { only } : {}),
+      ...(args.background ? { background: args.background } : {}),
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
